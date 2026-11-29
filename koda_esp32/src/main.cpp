@@ -1,161 +1,161 @@
 #include <Arduino.h>
 
-String lineBuf = "";
-String uart0Buf = "";
-unsigned long lastSend = 0;
-unsigned long lastHbSent = 0;
-unsigned long lastHbRx = 0;
-bool linkOk = true;
-uint8_t seqNum = 0;
+uint8_t next_seq = 1;
+bool pending_active = false;
+uint8_t pending_seq = 0;
+char pending_type[16] = "";
+char pending_payload[24] = "";
+unsigned long last_send_ms = 0;
+uint8_t retry_count = 0;
 
-// Command waiting for ACK/REFUSED
-bool pending = false;
-uint8_t pendingSeq = 0;
-char pendingFrame[64];
-uint8_t attempts = 0;
-unsigned long lastTry = 0;
-const unsigned long RETRY_MS = 200;
-const uint8_t MAX_ATTEMPTS = 3;
-const unsigned long HB_TIMEOUT_MS = 3000;
+unsigned long last_hb_tx_ms = 0;
+unsigned long last_hb_rx_ms = 0;
+bool link_was_ok = false;
 
-static uint8_t crc8(const char *s, size_t n) {
-  uint8_t c = 0;
-  for (size_t i = 0; i < n; i++) {
-    c ^= (uint8_t)s[i];
-    for (int b = 0; b < 8; b++)
-      c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x07) : (uint8_t)(c << 1);
-  }
-  return c;
+char rx_buf[160];
+size_t rx_len = 0;
+
+uint8_t crc8(const char *s, size_t n) {
+    uint8_t c = 0;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= (uint8_t)s[i];
+        for (int b = 0; b < 8; ++b)
+            c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x07) : (uint8_t)(c << 1);
+    }
+    return c;
 }
 
-static void buildFrame(char *out, size_t outSize, uint8_t seq,
-                       const char *type, const char *payload) {
-  char body[48];
-  snprintf(body, sizeof(body), "%u,%s,%s", seq, type, payload);
-  snprintf(out, outSize, "$%s*%02X", body, crc8(body, strlen(body)));
+void transmitFrame(uint8_t seq, const char *type, const char *payload) {
+    char body[48];
+    snprintf(body, sizeof(body), "%u,%s,%s", seq, type, payload);
+    uint8_t c = crc8(body, strlen(body));
+    char frame[64];
+    snprintf(frame, sizeof(frame), "$%s*%02X\n", body, c);
+    Serial.print(frame);
 }
 
-static void sendCommand(const char *payload) {
-  seqNum++;
-  if (seqNum == 0) seqNum = 1;  // seq 0 is reserved for heartbeats
-  pendingSeq = seqNum;
-  buildFrame(pendingFrame, sizeof(pendingFrame), seqNum, "CMD", payload);
-  Serial.println(pendingFrame);
-  Serial0.println(pendingFrame);
-  pending = true;
-  attempts = 1;
-  lastTry = millis();
+void sendKodaCommand(const char *type, const char *payload) {
+    pending_seq = next_seq++;
+    if (next_seq == 0) next_seq = 1;
+    strncpy(pending_type, type, sizeof(pending_type) - 1);
+    strncpy(pending_payload, payload, sizeof(pending_payload) - 1);
+    pending_active = true;
+    retry_count = 0;
+    last_send_ms = millis();
+    transmitFrame(pending_seq, pending_type, pending_payload);
+    Serial.printf("[KODA TX] %s %s (seq %u)\n", pending_type, pending_payload, pending_seq);
 }
 
-static void handleFrame(const String &line) {
-  int star = line.lastIndexOf('*');
-  if (!line.startsWith("$") || star < 0 || (int)line.length() - star != 3) return;
-  String body = line.substring(1, star);
-  uint8_t rx = (uint8_t)strtoul(line.substring(star + 1).c_str(), nullptr, 16);
-  if (crc8(body.c_str(), body.length()) != rx) return;
+void handleLine(char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t')) {
+        line[--len] = '\0';
+    }
+    if (len == 0) return;
 
-  int c1 = body.indexOf(',');
-  int c2 = body.indexOf(',', c1 + 1);
-  if (c1 < 0 || c2 < 0) return;
+    // 1. إطارات UART القادمة من Pico W
+    if (line[0] == '$') {
+        char *star = strrchr(line, '*');
+        if (!star || strlen(star) != 3) return;
+        uint8_t rx_crc = (uint8_t)strtoul(star + 1, nullptr, 16);
+        size_t body_len = (size_t)(star - (line + 1));
+        if (crc8(line + 1, body_len) != rx_crc) return;
 
-  int seq = body.substring(0, c1).toInt();
-  String type = body.substring(c1 + 1, c2);
-  String payload = body.substring(c2 + 1);
+        *star = '\0';
+        char *body = line + 1;
+        char *c1 = strchr(body, ',');
+        if (!c1) return;
+        *c1 = '\0';
+        char *type = c1 + 1;
+        char *c2 = strchr(type, ',');
+        if (!c2) return;
+        *c2 = '\0';
+        char *payload = c2 + 1;
 
-  if (type == "HB") {
-    lastHbRx = millis();
-    return;
-  }
+        uint8_t seq = (uint8_t)atoi(body);
+        if (strcmp(type, "HB") == 0) {
+            last_hb_rx_ms = millis();
+            return;
+        }
 
-  if (pending && seq == pendingSeq && (type == "ACK" || type == "REFUSED")) {
-    pending = false;
-    Serial.printf("[KODA] %s %s (seq %d)\n", type.c_str(), payload.c_str(), seq);
-  }
-}
+        if (pending_active && seq == pending_seq) {
+            pending_active = false;
+            Serial.printf("[KODA] %s %s (seq %u)\n", type, payload, seq);
+        }
+        return;
+    }
 
-static void processIncomingLine(String &buf) {
-  buf.trim();
-  if (buf.length() == 0) return;
-  if (buf.startsWith("$")) {
-    handleFrame(buf);
-  } else if (buf.startsWith("ALERT:")) {
-    Serial.println("[PICO ALERT] " + buf);
-    } else if (buf.startsWith("WARN:")) {
-    Serial.println("[PICO WARN] " + buf);
-  } else if (buf.startsWith("CMD:")) {
-    Serial.println(buf);
-    Serial0.println(buf);
-  }
+    // 2. رسائل الحالة القادمة من Pico W
+    if (strncmp(line, "ALERT:", 6) == 0) {
+        Serial.printf("[PICO ALERT] %s\n", line);
+        return;
+    }
+    if (strncmp(line, "WARN:", 5) == 0) {
+        Serial.printf("[PICO WARN] %s\n", line);
+        return;
+    }
+    if (strncmp(line, "SAFE|", 5) == 0 || line[0] == '[') {
+        return;
+    }
+
+    // 3. أوامر المستخدم المكتوبة في التيرمينال
+    for (size_t i = 0; line[i]; ++i) line[i] = toupper(line[i]);
+
+    if (strcmp(line, "CUT_GAS") == 0 || strcmp(line, "1") == 0) {
+        sendKodaCommand("CMD", "CUT_GAS");
+    } else if (strcmp(line, "CUT_PWR") == 0 || strcmp(line, "2") == 0) {
+        sendKodaCommand("CMD", "CUT_PWR");
+    } else if (strcmp(line, "RESTORE") == 0 || strcmp(line, "3") == 0) {
+        sendKodaCommand("CMD", "RESTORE");
+    } else if (strcmp(line, "STATUS") == 0 || strcmp(line, "4") == 0) {
+        sendKodaCommand("STATUS", "ALL");
+    } else {
+        Serial.println("Commands: [1] CUT_GAS | [2] CUT_PWR | [3] RESTORE | [4] STATUS");
+    }
 }
 
 void setup() {
-  Serial.begin(115200);
-  Serial0.begin(115200);
-  delay(1000);
-  Serial.println("[KODA ESP32-S3] Ready.");
+    Serial.begin(115200);
+    delay(1000);
+    Serial.println("\n[KODA ESP32-S3] Ready.");
+    Serial.println("Commands: [1] CUT_GAS | [2] CUT_PWR | [3] RESTORE | [4] STATUS");
 }
 
 void loop() {
-  unsigned long now = millis();
+    unsigned long now = millis();
 
-  // Heartbeat out, once per second
-  if (now - lastHbSent >= 1000) {
-    char hb[32];
-    buildFrame(hb, sizeof(hb), 0, "HB", "");
-    Serial.println(hb);
-    Serial0.println(hb);
-    lastHbSent = now;
-  }
-
-  // New command every 10 s, only when none is waiting for a reply
-  if (!pending && now - lastSend > 10000) {
-    sendCommand("CUT_GAS");
-    lastSend = now;
-  }
-
-  // Retry the same frame (same seq), up to MAX_ATTEMPTS in total
-  if (pending && now - lastTry >= RETRY_MS) {
-    if (attempts < MAX_ATTEMPTS) {
-      Serial.println(pendingFrame);
-      Serial0.println(pendingFrame);
-      attempts++;
-      lastTry = now;
-    } else {
-      pending = false;
-      Serial.printf("[KODA] No reply to seq %u, giving up\n", pendingSeq);
+    if (now - last_hb_tx_ms >= 1000) {
+        last_hb_tx_ms = now;
+        Serial.print("$0,HB,*12\n");
+        bool link_ok = (last_hb_rx_ms > 0) && (now - last_hb_rx_ms < 4000);
+        if (link_ok != link_was_ok) {
+            link_was_ok = link_ok;
+            Serial.println(link_ok ? "[KODA] Link OK" : "[KODA] Link LOST");
+        }
     }
-  }
 
-  // Link status from the Pico's heartbeat
-  bool ok = (now - lastHbRx) < HB_TIMEOUT_MS;
-  if (ok != linkOk) {
-    linkOk = ok;
-    Serial.println(ok ? "[KODA] Link OK" : "[KODA] Link LOST");
-  }
-
-  // Read from USB CDC Serial
-  while (Serial.available() > 0) {
-    char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (lineBuf.length() > 0) {
-        processIncomingLine(lineBuf);
-        lineBuf = "";
-      }
-    } else {
-      lineBuf += c;
+    if (pending_active && (now - last_send_ms >= 500)) {
+        if (retry_count < 5) {
+            retry_count++;
+            last_send_ms = now;
+            transmitFrame(pending_seq, pending_type, pending_payload);
+        } else {
+            pending_active = false;
+            Serial.printf("[KODA] TIMEOUT waiting for seq %u\n", pending_seq);
+        }
     }
-  }
 
-  // Read from UART0 (Serial0 - Wokwi RFC2217 port 4000)
-  while (Serial0.available() > 0) {
-    char c = (char)Serial0.read();
-    if (c == '\n' || c == '\r') {
-      if (uart0Buf.length() > 0) {
-        processIncomingLine(uart0Buf);
-        uart0Buf = "";
-      }
-    } else {
-      uart0Buf += c;
+    while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n' || c == '\r') {
+            if (rx_len > 0) {
+                rx_buf[rx_len] = '\0';
+                handleLine(rx_buf);
+                rx_len = 0;
+            }
+        } else if (rx_len < sizeof(rx_buf) - 1) {
+            rx_buf[rx_len++] = c;
+        }
     }
-  }
 }
