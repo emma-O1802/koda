@@ -16,6 +16,7 @@ constexpr uint PIN_LED_ALARM   = 13; // Red LED
 constexpr uint PIN_BUZZER      = 12; // Piezo buzzer
 constexpr uint PIN_RELAY_GAS   = 17; // Gas valve relay (1 = ON/OPEN, 0 = CUTOFF)
 constexpr uint PIN_RELAY_POWER = 18; // Main power relay (1 = ON, 0 = CUTOFF)
+constexpr uint PIN_RESET       = 22; // Reset button (to GND when pressed)
 
 // UART0 for ESP32-S3 Edge/Voice Node communication
 #define UART_ESP uart0
@@ -188,6 +189,10 @@ int main() {
     init_out_pin(PIN_RELAY_GAS, true);
     init_out_pin(PIN_RELAY_POWER, true);
 
+    gpio_init(PIN_RESET);
+    gpio_set_dir(PIN_RESET, GPIO_IN);
+    gpio_pull_up(PIN_RESET);
+
     // Manual override flags requested via UART
     bool manual_gas_cut   = false;
     bool manual_power_cut = false;
@@ -212,6 +217,7 @@ int main() {
     size_t rx_len = 0;
     char uart_msg[112];
     bool last_any_hazard = false;
+    bool hazard_latched = false;
 
     while (true) {
         watchdog_update();
@@ -263,12 +269,16 @@ int main() {
         DhtReading dht = read_dht22(PIN_DHT22);
         bool temp_hazard = dht.valid && (dht.temperature_c >= TEMP_HIGH_THRESHOLD);
         bool any_hazard = gas_hazard || temp_hazard;
+        bool raw_hazard = any_hazard;
+        if (raw_hazard) hazard_latched = true;
+        if (hazard_latched && !raw_hazard && gpio_get(PIN_RESET) == 0) hazard_latched = false;
+        any_hazard = hazard_latched;
         last_any_hazard = any_hazard;
 
         // Relays: safety hazard overrides restore; manual command can also cut
         bool gas_relay_on   = (!gas_hazard) && (!manual_gas_cut);
         bool power_relay_on = (!any_hazard) && (!manual_power_cut);
-
+        gas_relay_on = gas_relay_on && !hazard_latched;
         gpio_put(PIN_RELAY_GAS, gas_relay_on ? 1 : 0);
         gpio_put(PIN_RELAY_POWER, power_relay_on ? 1 : 0);
 
