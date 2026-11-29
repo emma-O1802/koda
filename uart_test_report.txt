@@ -1,0 +1,24 @@
+====================================================================
+  KODA HOME - MILESTONE M1 UART RELIABILITY & SAFETY TEST REPORT
+  Timestamp: 2026-11-30 00:33:15
+====================================================================
+1. 500-Message Reliability & Latency Test:
+   - Total Messages Sent       : 500
+   - Valid Replies Received    : 500/500 (100.00%) [Target >= 99.0% -> PASS]
+   - Valid Reply CRC-8 Check   : 500/500
+   - Retransmissions Triggered : 0
+   - Round-Trip Latency (RTT)  : Avg=87.1 ms | Min=67.5 ms | Max=155.9 ms
+   - Total Test Duration       : 51.3 s
+
+2. Fault Injection (Corrupted CRC-8 Bytes):
+   - Corrupted Frames Sent     : 10
+   - Silently Dropped Frames   : 10/10 (100.0%) [Target 100% -> PASS]
+
+3. Idempotency (Duplicate Sequence Number):
+   - Cached Reply Returned     : PASS
+
+4. Safety Priority Override (Active Hazard State):
+   - ON/RESTORE Commands Sent  : 5
+   - Commands Refused (HAZARD) : 5/5 (100.0%) [Target 100% -> PASS]
+   - Emergency OFF Allowed     : PASS (ACK received)
+====================================================================
