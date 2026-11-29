@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "pico/stdlib.h"
 #include "hardware/adc.h"
 #include "hardware/gpio.h"
@@ -8,33 +9,45 @@
 #include "hardware/watchdog.h"
 
 // Sensor & Actuator Pins
-constexpr uint PIN_MQ9_ADC     = 26; // ADC0
-constexpr uint PIN_MQ9_DOUT    = 16; // Digital threshold pin
-constexpr uint PIN_DHT22       = 15; // DHT22 data pin
-constexpr uint PIN_LED_SAFE    = 14; // Green LED
-constexpr uint PIN_LED_ALARM   = 13; // Red LED
-constexpr uint PIN_BUZZER      = 12; // Piezo buzzer
-constexpr uint PIN_RELAY_GAS   = 17; // Gas valve relay (1 = ON/OPEN, 0 = CUTOFF)
-constexpr uint PIN_RELAY_POWER = 18; // Main power relay (1 = ON, 0 = CUTOFF)
-constexpr uint PIN_RESET       = 22; // Reset button (to GND when pressed)
+constexpr uint PIN_MQ9_ADC       = 26; // ADC0
+constexpr uint PIN_THERM_ADC     = 27; // ADC1 (NTC Thermistor)
+constexpr uint PIN_MQ9_DOUT      = 16; // Digital threshold pin
+constexpr uint PIN_DHT22         = 15; // DHT22 data pin
+constexpr uint PIN_LED_SAFE      = 14; // Green LED
+constexpr uint PIN_LED_ALARM     = 13; // Red LED
+constexpr uint PIN_BUZZER        = 12; // Piezo buzzer
+constexpr uint PIN_LED_WARN      = 11; // Yellow Warning LED
+constexpr uint PIN_RELAY_GAS     = 17; // Gas valve relay (1 = ON/OPEN, 0 = CUTOFF)
+constexpr uint PIN_RELAY_POWER   = 18; // Main power relay (1 = ON, 0 = CUTOFF)
+constexpr uint PIN_RESET         = 22; // Reset button (to GND when pressed)
 
 // UART0 for ESP32-S3 Edge/Voice Node communication
 #define UART_ESP uart0
-constexpr uint UART_BAUD_RATE  = 115200;
-constexpr uint PIN_UART_TX     = 0;  // GP0 -> ESP32-S3 RX
-constexpr uint PIN_UART_RX     = 1;  // GP1 <- ESP32-S3 TX
+constexpr uint UART_BAUD_RATE    = 115200;
+constexpr uint PIN_UART_TX       = 0;  // GP0 -> ESP32-S3 RX
+constexpr uint PIN_UART_RX       = 1;  // GP1 <- ESP32-S3 TX
 
-// Safety Thresholds & 10 Hz Sampling Config
-constexpr uint16_t GAS_ADC_THRESHOLD   = 2800; // 0..4095
-constexpr float    TEMP_HIGH_THRESHOLD = 50.0f; // Celsius
-constexpr size_t   MA_WINDOW           = 10;    // 10 samples @ 10 Hz = 1.0 s moving average
-constexpr uint8_t  CONFIRM_TICKS_REQ   = 10;    // 10 ticks @ 10 Hz = 1.0 s hazard confirmation
+// Safety Thresholds (Warning vs Hazard) & 10 Hz Sampling Config
+constexpr uint16_t GAS_ADC_WARN_THRESHOLD    = 3200; // Warning level (0..4095)
+constexpr uint16_t GAS_ADC_HAZARD_THRESHOLD  = 3700; // Hazard level (0..4095)
+constexpr float    TEMP_WARN_THRESHOLD       = 38.0f; // Warning Celsius
+constexpr float    TEMP_HAZARD_THRESHOLD     = 50.0f; // Hazard Celsius
+constexpr float    NTC_BETA                  = 3950.0f;
+constexpr size_t   MA_WINDOW                 = 10;    // 10 samples @ 10 Hz = 1.0 s moving average
+constexpr uint8_t  CONFIRM_TICKS_REQ         = 10;    // 10 ticks @ 10 Hz = 1.0 s hazard confirmation
 
 struct DhtReading {
     bool valid;
     float temperature_c;
     float humidity_rh;
 };
+
+static float adc_to_ntc_celsius(uint16_t adc_val) {
+    if (adc_val <= 1 || adc_val >= 4094) return -273.15f;
+    float ratio = (4095.0f / static_cast<float>(adc_val)) - 1.0f;
+    float kelvin = 1.0f / (logf(1.0f / ratio) / NTC_BETA + (1.0f / 298.15f));
+    return kelvin - 273.15f;
+}
 
 static DhtReading read_dht22(uint pin) {
     uint8_t data[5] = {0, 0, 0, 0, 0};
@@ -106,7 +119,7 @@ static void send_frame(unsigned seq, const char *type, const char *payload) {
     uart_puts(UART_ESP, last_reply);
 }
 
-static void handle_frame(const char *line, bool &gas_cut, bool &pwr_cut, bool hazard) {
+static void handle_frame(const char *line, bool &gas_cut, bool &pwr_cut, bool hazard, bool warning) {
     const char *star = strrchr(line, '*');
     if (line[0] != '$' || star == nullptr || strlen(star) != 3) return;
 
@@ -143,7 +156,6 @@ static void handle_frame(const char *line, bool &gas_cut, bool &pwr_cut, bool ha
         return;
     }
 
-    // Repeated seq: resend the earlier reply, do not apply the command again
     if (seq == last_seq) {
         uart_puts(UART_ESP, last_reply);
         return;
@@ -169,7 +181,8 @@ static void handle_frame(const char *line, bool &gas_cut, bool &pwr_cut, bool ha
             send_frame(seq, "REFUSED", "UNKNOWN");
         }
     } else if (strcmp(type, "STATUS") == 0) {
-        send_frame(seq, "STATUS", hazard ? "HAZARD" : "NORMAL");
+        const char *st = hazard ? "HAZARD" : (warning ? "WARNING" : "NORMAL");
+        send_frame(seq, "STATUS", st);
     }
 }
 
@@ -184,10 +197,11 @@ int main() {
     if (watchdog_caused_reboot()) {
         printf("[KODA] Recovered from Watchdog reboot!\n");
     }
-    printf("[KODA] Safety node initialized (10 Hz MA + 1s Confirm + Latch + Framed UART).\n");
+    printf("[KODA] Safety node initialized (MQ-9 + Thermistor + DHT22 + Warning/Hazard).\n");
 
     // Outputs: Safe state on boot
     init_out_pin(PIN_LED_SAFE, true);
+    init_out_pin(PIN_LED_WARN, false);
     init_out_pin(PIN_LED_ALARM, false);
     init_out_pin(PIN_BUZZER, false);
     init_out_pin(PIN_RELAY_GAS, true);
@@ -210,35 +224,46 @@ int main() {
 
     adc_init();
     adc_gpio_init(PIN_MQ9_ADC);
-    adc_select_input(0);
+    adc_gpio_init(PIN_THERM_ADC);
 
-    // Pre-fill 1-second moving average buffer with initial ADC reading
+    // Pre-fill 1-second moving average buffers for MQ-9 (ADC0) and Thermistor (ADC1)
     uint16_t gas_buf[MA_WINDOW];
+    uint16_t ntc_buf[MA_WINDOW];
     uint32_t gas_sum = 0;
-    size_t   gas_idx = 0;
-    uint16_t init_adc = adc_read();
+    uint32_t ntc_sum = 0;
+    size_t   ma_idx  = 0;
+
+    adc_select_input(0);
+    uint16_t init_gas = adc_read();
+    adc_select_input(1);
+    uint16_t init_ntc = adc_read();
+
     for (size_t i = 0; i < MA_WINDOW; ++i) {
-        gas_buf[i] = init_adc;
-        gas_sum += init_adc;
+        gas_buf[i] = init_gas;
+        gas_sum += init_gas;
+        ntc_buf[i] = init_ntc;
+        ntc_sum += init_ntc;
     }
 
     watchdog_enable(2000, 1);
 
     char rx_line[64];
     size_t rx_len = 0;
-    char uart_msg[112];
+    char uart_msg[140];
 
-    DhtReading last_dht = {false, 0.0f, 0.0f};
+    DhtReading last_dht   = {false, 0.0f, 0.0f};
     uint8_t confirm_ticks = 0;
     uint8_t tick_10hz     = 0;
     bool last_any_hazard  = false;
+    bool last_any_warning = false;
     bool hazard_latched   = false;
     bool link_was_ok      = true;
+    bool reset_pressed    = false;
 
     while (true) {
         watchdog_update();
 
-        // 1. Poll incoming UART commands at 10 Hz (fast <=100ms response for 200ms ESP retry)
+        // 1. Poll incoming UART commands at 10 Hz
         while (uart_is_readable(UART_ESP)) {
             char c = uart_getc(UART_ESP);
             if (c == '\n' || c == '\r') {
@@ -246,7 +271,8 @@ int main() {
                     rx_line[rx_len] = '\0';
                     printf("[UART RX RAW] %s\n", rx_line);
                     if (rx_line[0] == '$') {
-                        handle_frame(rx_line, manual_gas_cut, manual_power_cut, last_any_hazard);
+                        handle_frame(rx_line, manual_gas_cut, manual_power_cut,
+                                     last_any_hazard, last_any_warning);
                     } else if (strcmp(rx_line, "CMD:CUT_GAS") == 0) {
                         manual_gas_cut = true;
                         uart_puts(UART_ESP, "ACK:CUT_GAS\n");
@@ -277,20 +303,44 @@ int main() {
             }
         }
 
-        // 3. 10 Hz MQ-9 sampling & 1.0 s moving average
-        uint16_t raw_sample = adc_read();
-        gas_sum -= gas_buf[gas_idx];
-        gas_buf[gas_idx] = raw_sample;
-        gas_sum += raw_sample;
-        gas_idx = (gas_idx + 1) % MA_WINDOW;
+        // 3. 10 Hz MQ-9 (ADC0) & Thermistor (ADC1) sampling + 1.0 s moving average
+        adc_select_input(0);
+        uint16_t raw_gas = adc_read();
+        adc_select_input(1);
+        uint16_t raw_ntc = adc_read();
+
+        gas_sum -= gas_buf[ma_idx];
+        gas_buf[ma_idx] = raw_gas;
+        gas_sum += raw_gas;
+
+        ntc_sum -= ntc_buf[ma_idx];
+        ntc_buf[ma_idx] = raw_ntc;
+        ntc_sum += raw_ntc;
+
+        ma_idx = (ma_idx + 1) % MA_WINDOW;
+
         uint16_t gas_avg = static_cast<uint16_t>(gas_sum / MA_WINDOW);
+        uint16_t ntc_avg = static_cast<uint16_t>(ntc_sum / MA_WINDOW);
+        float    ntc_c   = adc_to_ntc_celsius(ntc_avg);
 
-        bool gas_dout_low = (gpio_get(PIN_MQ9_DOUT) == 0);
-        bool gas_raw_hazard  = gas_dout_low || (gas_avg >= GAS_ADC_THRESHOLD);
-        bool temp_raw_hazard = last_dht.valid && (last_dht.temperature_c >= TEMP_HIGH_THRESHOLD);
-        bool raw_hazard      = gas_raw_hazard || temp_raw_hazard;
+        // Evaluate Warning & Hazard thresholds across MQ-9, Thermistor, and DHT22
+        bool gas_hazard     = (gas_avg >= GAS_ADC_HAZARD_THRESHOLD);
+        bool gas_warning    = (!gas_hazard) && (gas_avg >= GAS_ADC_WARN_THRESHOLD);
 
-        // 4. 1.0 s confirmation window (10 consecutive 100ms ticks) & Latch
+        bool ntc_valid      = (ntc_c > -100.0f && ntc_c < 200.0f);
+        bool ntc_hazard     = ntc_valid && (ntc_c >= TEMP_HAZARD_THRESHOLD);
+        bool ntc_warning    = ntc_valid && (!ntc_hazard) && (ntc_c >= TEMP_WARN_THRESHOLD);
+
+        bool dht_hazard     = last_dht.valid && (last_dht.temperature_c >= TEMP_HAZARD_THRESHOLD);
+        bool dht_warning    = last_dht.valid && (!dht_hazard) && (last_dht.temperature_c >= TEMP_WARN_THRESHOLD);
+
+        bool temp_hazard    = ntc_hazard || dht_hazard;
+        bool temp_warning   = (!temp_hazard) && (ntc_warning || dht_warning);
+
+        bool raw_hazard     = gas_hazard || temp_hazard;
+        bool raw_warning    = (!raw_hazard) && (gas_warning || temp_warning);
+
+        // 4. 1.0 s confirmation window (10 consecutive 100ms ticks) & Latch for Hazard
         if (raw_hazard) {
             if (confirm_ticks < CONFIRM_TICKS_REQ) confirm_ticks++;
         } else {
@@ -301,14 +351,16 @@ int main() {
         if (confirmed_hazard) {
             hazard_latched = true;
         }
-        if (hazard_latched && !raw_hazard && gpio_get(PIN_RESET) == 0) {
+        if (hazard_latched && !raw_hazard && reset_pressed) {
             hazard_latched = false;
         }
 
-        bool any_hazard = hazard_latched;
-        last_any_hazard = any_hazard;
+        bool any_hazard  = hazard_latched;
+        bool any_warning = (!any_hazard) && raw_warning;
+        last_any_hazard  = any_hazard;
+        last_any_warning = any_warning;
 
-        // 5. Drive relays & indicators immediately (100ms responsiveness)
+        // 5. Drive relays & 3-stage indicators (Safe / Warning / Hazard)
         bool gas_relay_on   = (!confirmed_hazard) && (!manual_gas_cut) && (!hazard_latched);
         bool power_relay_on = (!any_hazard) && (!manual_power_cut);
 
@@ -317,51 +369,68 @@ int main() {
 
         if (any_hazard) {
             gpio_put(PIN_LED_SAFE, 0);
+            gpio_put(PIN_LED_WARN, 0);
             gpio_put(PIN_LED_ALARM, 1);
             gpio_put(PIN_BUZZER, 1);
+        } else if (any_warning) {
+            gpio_put(PIN_LED_SAFE, 0);
+            gpio_put(PIN_LED_ALARM, 0);
+            gpio_put(PIN_LED_WARN, 1);
+            gpio_put(PIN_BUZZER, (tick_10hz == 0) ? 1 : 0);
         } else {
             gpio_put(PIN_LED_SAFE, 1);
+            gpio_put(PIN_LED_WARN, 0);
             gpio_put(PIN_LED_ALARM, 0);
             gpio_put(PIN_BUZZER, 0);
         }
 
         // 6. Once per second (every 10 ticks): transmit telemetry & log status
         if (tick_10hz == 0) {
+            const char *reason = (gas_hazard || gas_warning) && (temp_hazard || temp_warning) ? "GAS+TEMP"
+                               : ((gas_hazard || gas_warning) ? "GAS" : "TEMP");
+
             if (any_hazard) {
-                const char* reason = (gas_raw_hazard && temp_raw_hazard) ? "GAS+TEMP"
-                                   : (gas_raw_hazard ? "GAS" : "TEMP");
                 snprintf(uart_msg, sizeof(uart_msg),
-                         "ALERT:%s|ADC_AVG=%u|T=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
-                         reason, gas_avg,
+                         "ALERT:%s|GAS=%u|TNTC=%.1f|TDHT=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
+                         reason, gas_avg, ntc_c,
                          last_dht.valid ? last_dht.temperature_c : -1.0f,
                          last_dht.valid ? last_dht.humidity_rh : -1.0f,
                          gas_relay_on ? 1 : 0, power_relay_on ? 1 : 0);
                 uart_puts(UART_ESP, uart_msg);
-                printf("[ALARM:%s] GasRly=%s PwrRly=%s | AvgADC=%u | Temp=%.1fC Hum=%.1f%%\n",
-                       reason,
-                       gas_relay_on ? "ON" : "CUT",
-                       power_relay_on ? "ON" : "CUT",
-                       gas_avg,
-                       last_dht.valid ? last_dht.temperature_c : -1.0f,
-                       last_dht.valid ? last_dht.humidity_rh : -1.0f);
+                printf("[ALARM:%s] GasRly=%s PwrRly=%s | Gas=%u | T_NTC=%.1fC T_DHT=%.1fC\n",
+                       reason, gas_relay_on ? "ON" : "CUT", power_relay_on ? "ON" : "CUT",
+                       gas_avg, ntc_c, last_dht.valid ? last_dht.temperature_c : -1.0f);
+            } else if (any_warning) {
+                snprintf(uart_msg, sizeof(uart_msg),
+                         "WARN:%s|GAS=%u|TNTC=%.1f|TDHT=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
+                         reason, gas_avg, ntc_c,
+                         last_dht.valid ? last_dht.temperature_c : -1.0f,
+                         last_dht.valid ? last_dht.humidity_rh : -1.0f,
+                         gas_relay_on ? 1 : 0, power_relay_on ? 1 : 0);
+                uart_puts(UART_ESP, uart_msg);
+                printf("[WARN:%s] GasRly=%s PwrRly=%s | Gas=%u | T_NTC=%.1fC T_DHT=%.1fC\n",
+                       reason, gas_relay_on ? "ON" : "CUT", power_relay_on ? "ON" : "CUT",
+                       gas_avg, ntc_c, last_dht.valid ? last_dht.temperature_c : -1.0f);
             } else {
                 snprintf(uart_msg, sizeof(uart_msg),
-                         "SAFE|ADC_AVG=%u|T=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
-                         gas_avg,
+                         "SAFE|GAS=%u|TNTC=%.1f|TDHT=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
+                         gas_avg, ntc_c,
                          last_dht.valid ? last_dht.temperature_c : -1.0f,
                          last_dht.valid ? last_dht.humidity_rh : -1.0f,
                          gas_relay_on ? 1 : 0, power_relay_on ? 1 : 0);
                 uart_puts(UART_ESP, uart_msg);
-                printf("[SAFE] GasRly=%s PwrRly=%s | AvgADC=%u | Temp=%.1fC Hum=%.1f%%\n",
-                       gas_relay_on ? "ON" : "CUT",
-                       power_relay_on ? "ON" : "CUT",
-                       gas_avg,
-                       last_dht.valid ? last_dht.temperature_c : -1.0f,
-                       last_dht.valid ? last_dht.humidity_rh : -1.0f);
+                printf("[SAFE] GasRly=%s PwrRly=%s | Gas=%u | T_NTC=%.1fC T_DHT=%.1fC\n",
+                       gas_relay_on ? "ON" : "CUT", power_relay_on ? "ON" : "CUT",
+                       gas_avg, ntc_c, last_dht.valid ? last_dht.temperature_c : -1.0f);
             }
         }
 
         tick_10hz = (tick_10hz + 1) % 10;
-        sleep_ms(100);
+
+        reset_pressed = false;
+        for (int s = 0; s < 10; ++s) {
+            if (gpio_get(PIN_RESET) == 0) reset_pressed = true;
+            sleep_ms(10);
+        }
     }
 }

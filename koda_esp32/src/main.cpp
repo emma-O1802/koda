@@ -80,6 +80,8 @@ static void processIncomingLine(String &buf) {
     handleFrame(buf);
   } else if (buf.startsWith("ALERT:")) {
     Serial.println("[PICO ALERT] " + buf);
+    } else if (buf.startsWith("WARN:")) {
+    Serial.println("[PICO WARN] " + buf);
   } else if (buf.startsWith("CMD:")) {
     Serial.println(buf);
     Serial0.println(buf);
