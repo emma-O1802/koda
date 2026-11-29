@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "author": "Koda Home",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "wokwi-pi-pico",
+      "id": "pico",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-gas-sensor",
+      "id": "mq9",
+      "top": -160,
+      "left": -150,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-dht22",
+      "id": "dht",
+      "top": -160,
+      "left": 40,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_safe",
+      "top": 120,
+      "left": -140,
+      "attrs": { "color": "green" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_alarm",
+      "top": 120,
+      "left": -90,
+      "attrs": { "color": "red" }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "buzzer",
+      "top": 110,
+      "left": -40,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay_gas",
+      "top": 240,
+      "left": -140,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay_pwr",
+      "top": 240,
+      "left": 40,
+      "attrs": {}
+    }
+  ],
+  "connections": [
+    [ "pico:GP0", "$serialMonitor:RX", "", [] ],
+    [ "pico:GP1", "$serialMonitor:TX", "", [] ],
+
+    [ "mq9:VCC", "pico:3V3", "red", [] ],
+    [ "mq9:GND", "pico:GND.2", "black", [] ],
+    [ "mq9:AOUT", "pico:GP26", "green", [] ],
+    [ "mq9:DOUT", "pico:GP16", "orange", [] ],
+
+    [ "dht:VCC", "pico:3V3", "red", [] ],
+    [ "dht:GND", "pico:GND.3", "black", [] ],
+    [ "dht:SDA", "pico:GP15", "purple", [] ],
+
+    [ "led_safe:A", "pico:GP14", "green", [] ],
+    [ "led_safe:C", "pico:GND.4", "black", [] ],
+
+    [ "led_alarm:A", "pico:GP13", "red", [] ],
+    [ "led_alarm:C", "pico:GND.4", "black", [] ],
+
+    [ "buzzer:1", "pico:GP12", "orange", [] ],
+    [ "buzzer:2", "pico:GND.4", "black", [] ],
+
+    [ "relay_gas:VCC", "pico:VBUS", "red", [] ],
+    [ "relay_gas:GND", "pico:GND.5", "black", [] ],
+    [ "relay_gas:IN", "pico:GP17", "cyan", [] ],
+
+    [ "relay_pwr:VCC", "pico:VBUS", "red", [] ],
+    [ "relay_pwr:GND", "pico:GND.6", "black", [] ],
+    [ "relay_pwr:IN", "pico:GP18", "magenta", [] ]
+  ]
+}

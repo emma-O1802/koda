@@ -1,0 +1,5 @@
+[wokwi]
+version = 1
+firmware = 'build/koda.uf2'
+elf = 'build/koda.elf'
+rfc2217ServerPort = 4001

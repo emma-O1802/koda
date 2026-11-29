@@ -23,7 +23,7 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
-set(PICO_BOARD pico2_w CACHE STRING "Board type")
+set(PICO_BOARD pico_w CACHE STRING "Board type")
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
@@ -34,36 +34,27 @@ project(koda C CXX ASM)
 pico_sdk_init()
 
 # Add executable. Default name is the project name, version 0.1
-
-add_executable(koda koda.cpp )
+add_executable(koda koda.cpp)
 
 pico_set_program_name(koda "koda")
 pico_set_program_version(koda "0.1")
 
-# Modify the below lines to enable/disable output over UART/USB
-pico_enable_stdio_uart(koda 1)
+# Enable USB output so Wokwi Terminal displays printf messages
+pico_enable_stdio_uart(koda 0)
 pico_enable_stdio_usb(koda 1)
 
 # Add the standard library to the build
 target_link_libraries(koda
-        pico_stdlib)
+        pico_stdlib
+        hardware_timer
+        hardware_watchdog
+        hardware_adc
+        hardware_uart
+)
 
 # Add the standard include files to the build
 target_include_directories(koda PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
 )
 
-# Add any user requested libraries
-target_link_libraries(koda 
-        hardware_timer
-        hardware_watchdog
-        
-        )
-target_link_libraries(koda
-        hardware_adc
-        hardware_uart
-        hardware_watchdog
-        )        
-
 pico_add_extra_outputs(koda)
-
