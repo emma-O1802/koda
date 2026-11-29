@@ -84,6 +84,7 @@ static void init_out_pin(uint pin, bool initial_state) {
 // ---- Framed UART protocol (see docs/uart_spec.md) ----
 static int  last_seq = -1;
 static char last_reply[80] = "";
+static uint32_t last_hb_ms = 0; // time of the last heartbeat from the ESP32
 
 // CRC-8: poly 0x07, init 0x00, no reflection, no final XOR
 static uint8_t crc8(const char *s, size_t n) {
@@ -136,6 +137,7 @@ static void handle_frame(const char *line, bool &gas_cut, bool &pwr_cut, bool ha
     long seq = strtol(body, &end, 10);
     if (*end != '\0' || seq < 0 || seq > 255) return;
 
+    if (strcmp(type, "HB") == 0) { last_hb_ms = to_ms_since_boot(get_absolute_time()); return; }
     if (strcmp(type, "HB") == 0) return; // heartbeat: no reply
 
     // Repeated seq: resend the earlier reply, do not apply the command again
@@ -218,6 +220,7 @@ int main() {
     char uart_msg[112];
     bool last_any_hazard = false;
     bool hazard_latched = false;
+    bool link_was_ok = true;
 
     while (true) {
         watchdog_update();
@@ -262,6 +265,14 @@ int main() {
             }
         }
 
+        // Heartbeat out, and link check (3 s without a heartbeat = link lost)
+        uart_puts(UART_ESP, "$0,HB,*12\n");
+        bool link_ok = (to_ms_since_boot(get_absolute_time()) - last_hb_ms) < 3000;
+        if (link_ok != link_was_ok) {
+            printf(link_ok ? "[LINK] OK\n" : "[LINK] LOST\n");
+            link_was_ok = link_ok;
+        }
+
         uint16_t gas_raw = adc_read();
         bool gas_dout_low = (gpio_get(PIN_MQ9_DOUT) == 0);
         bool gas_hazard = gas_dout_low || (gas_raw >= GAS_ADC_THRESHOLD);
@@ -279,6 +290,7 @@ int main() {
         bool gas_relay_on   = (!gas_hazard) && (!manual_gas_cut);
         bool power_relay_on = (!any_hazard) && (!manual_power_cut);
         gas_relay_on = gas_relay_on && !hazard_latched;
+
         gpio_put(PIN_RELAY_GAS, gas_relay_on ? 1 : 0);
         gpio_put(PIN_RELAY_POWER, power_relay_on ? 1 : 0);
 

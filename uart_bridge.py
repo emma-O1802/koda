@@ -19,7 +19,7 @@ def clean_rfc2217(data: bytes) -> bytes:
             i += 1
     return bytes(out)
 
-def forward_lines(src: socket.socket, dst: socket.socket, label: str, filter_prefix=None):
+def forward_lines(src: socket.socket, dst: socket.socket, label: str, allowed_prefixes=None):
     buf = ""
     try:
         while True:
@@ -35,7 +35,7 @@ def forward_lines(src: socket.socket, dst: socket.socket, label: str, filter_pre
                 line = line.strip()
                 if not line:
                     continue
-                if filter_prefix and not line.startswith(filter_prefix):
+                if allowed_prefixes and not line.startswith(allowed_prefixes):
                     continue
                 dst.sendall((line + "\n").encode("utf-8"))
                 print(f"[{label}] {line}")
@@ -48,11 +48,11 @@ def main():
     pico_sock = socket.create_connection((PICO_HOST, PICO_PORT), timeout=5)
     esp_sock.settimeout(None)
     pico_sock.settimeout(None)
-    print("Bridge active! Type CMD:CUT_GAS | CMD:CUT_PWR | CMD:RESTORE here and press Enter:")
+    print("Bridge active! Forwarding $ frames & CMD: commands...")
 
     t1 = threading.Thread(
         target=forward_lines,
-        args=(esp_sock, pico_sock, "ESP32 -> PICO", ("CMD:", "$")),
+        args=(esp_sock, pico_sock, "ESP32 -> PICO", ("$", "CMD:")),
         daemon=True
     )
     t2 = threading.Thread(
