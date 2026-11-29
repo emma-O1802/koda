@@ -24,9 +24,11 @@ constexpr uint UART_BAUD_RATE  = 115200;
 constexpr uint PIN_UART_TX     = 0;  // GP0 -> ESP32-S3 RX
 constexpr uint PIN_UART_RX     = 1;  // GP1 <- ESP32-S3 TX
 
-// Safety Thresholds
+// Safety Thresholds & 10 Hz Sampling Config
 constexpr uint16_t GAS_ADC_THRESHOLD   = 2800; // 0..4095
 constexpr float    TEMP_HIGH_THRESHOLD = 50.0f; // Celsius
+constexpr size_t   MA_WINDOW           = 10;    // 10 samples @ 10 Hz = 1.0 s moving average
+constexpr uint8_t  CONFIRM_TICKS_REQ   = 10;    // 10 ticks @ 10 Hz = 1.0 s hazard confirmation
 
 struct DhtReading {
     bool valid;
@@ -82,11 +84,10 @@ static void init_out_pin(uint pin, bool initial_state) {
 }
 
 // ---- Framed UART protocol (see docs/uart_spec.md) ----
-static int  last_seq = -1;
-static char last_reply[80] = "";
-static uint32_t last_hb_ms = 0; // time of the last heartbeat from the ESP32
+static int      last_seq = -1;
+static char     last_reply[80] = "";
+static uint32_t last_hb_ms = 0;
 
-// CRC-8: poly 0x07, init 0x00, no reflection, no final XOR
 static uint8_t crc8(const char *s, size_t n) {
     uint8_t c = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -97,7 +98,6 @@ static uint8_t crc8(const char *s, size_t n) {
     return c;
 }
 
-// Builds "$<seq>,<type>,<payload>*<crc>\n", sends it, and keeps it for duplicate requests
 static void send_frame(unsigned seq, const char *type, const char *payload) {
     char body[48];
     snprintf(body, sizeof(body), "%u,%s,%s", seq, type, payload);
@@ -129,6 +129,7 @@ static void handle_frame(const char *line, bool &gas_cut, bool &pwr_cut, bool ha
     if (c1 == nullptr) return;
     *c1 = '\0';
     char *type = c1 + 1;
+
     char *c2 = strchr(type, ',');
     if (c2 == nullptr) return;
     *c2 = '\0';
@@ -137,8 +138,10 @@ static void handle_frame(const char *line, bool &gas_cut, bool &pwr_cut, bool ha
     long seq = strtol(body, &end, 10);
     if (*end != '\0' || seq < 0 || seq > 255) return;
 
-    if (strcmp(type, "HB") == 0) { last_hb_ms = to_ms_since_boot(get_absolute_time()); return; }
-    if (strcmp(type, "HB") == 0) return; // heartbeat: no reply
+    if (strcmp(type, "HB") == 0) {
+        last_hb_ms = to_ms_since_boot(get_absolute_time());
+        return;
+    }
 
     // Repeated seq: resend the earlier reply, do not apply the command again
     if (seq == last_seq) {
@@ -174,7 +177,6 @@ int main() {
     stdio_init_all();
     sleep_ms(1500);
 
-    // Initialize UART0 for ESP32-S3 communication
     uart_init(UART_ESP, UART_BAUD_RATE);
     gpio_set_function(PIN_UART_TX, GPIO_FUNC_UART);
     gpio_set_function(PIN_UART_RX, GPIO_FUNC_UART);
@@ -182,9 +184,9 @@ int main() {
     if (watchdog_caused_reboot()) {
         printf("[KODA] Recovered from Watchdog reboot!\n");
     }
-    printf("[KODA] Safety node initialized (MQ-9 + DHT22 + Relays + UART RX/TX).\n");
+    printf("[KODA] Safety node initialized (10 Hz MA + 1s Confirm + Latch + Framed UART).\n");
 
-    // Outputs: Safe state on boot (Green LED ON, Relays ON/Closed, Alarm OFF)
+    // Outputs: Safe state on boot
     init_out_pin(PIN_LED_SAFE, true);
     init_out_pin(PIN_LED_ALARM, false);
     init_out_pin(PIN_BUZZER, false);
@@ -195,11 +197,9 @@ int main() {
     gpio_set_dir(PIN_RESET, GPIO_IN);
     gpio_pull_up(PIN_RESET);
 
-    // Manual override flags requested via UART
     bool manual_gas_cut   = false;
     bool manual_power_cut = false;
 
-    // Inputs
     gpio_init(PIN_DHT22);
     gpio_set_dir(PIN_DHT22, GPIO_IN);
     gpio_pull_up(PIN_DHT22);
@@ -212,20 +212,33 @@ int main() {
     adc_gpio_init(PIN_MQ9_ADC);
     adc_select_input(0);
 
-    // Enable 2000ms Watchdog
+    // Pre-fill 1-second moving average buffer with initial ADC reading
+    uint16_t gas_buf[MA_WINDOW];
+    uint32_t gas_sum = 0;
+    size_t   gas_idx = 0;
+    uint16_t init_adc = adc_read();
+    for (size_t i = 0; i < MA_WINDOW; ++i) {
+        gas_buf[i] = init_adc;
+        gas_sum += init_adc;
+    }
+
     watchdog_enable(2000, 1);
 
     char rx_line[64];
     size_t rx_len = 0;
     char uart_msg[112];
-    bool last_any_hazard = false;
-    bool hazard_latched = false;
-    bool link_was_ok = true;
+
+    DhtReading last_dht = {false, 0.0f, 0.0f};
+    uint8_t confirm_ticks = 0;
+    uint8_t tick_10hz     = 0;
+    bool last_any_hazard  = false;
+    bool hazard_latched   = false;
+    bool link_was_ok      = true;
 
     while (true) {
         watchdog_update();
 
-        // Poll incoming UART commands from ESP32-S3 without blocking
+        // 1. Poll incoming UART commands at 10 Hz (fast <=100ms response for 200ms ESP retry)
         while (uart_is_readable(UART_ESP)) {
             char c = uart_getc(UART_ESP);
             if (c == '\n' || c == '\r') {
@@ -234,29 +247,16 @@ int main() {
                     printf("[UART RX RAW] %s\n", rx_line);
                     if (rx_line[0] == '$') {
                         handle_frame(rx_line, manual_gas_cut, manual_power_cut, last_any_hazard);
-                        rx_len = 0;
-                        continue;
-                    }
-                    if (strcmp(rx_line, "CMD:CUT_GAS") == 0) {
+                    } else if (strcmp(rx_line, "CMD:CUT_GAS") == 0) {
                         manual_gas_cut = true;
                         uart_puts(UART_ESP, "ACK:CUT_GAS\n");
-                        printf("[UART RX] Command -> CUT_GAS\n");
                     } else if (strcmp(rx_line, "CMD:CUT_PWR") == 0) {
                         manual_power_cut = true;
                         uart_puts(UART_ESP, "ACK:CUT_PWR\n");
-                        printf("[UART RX] Command -> CUT_PWR\n");
                     } else if (strcmp(rx_line, "CMD:RESTORE") == 0) {
                         manual_gas_cut = false;
                         manual_power_cut = false;
                         uart_puts(UART_ESP, "ACK:RESTORE\n");
-                        printf("[UART RX] Command -> RESTORE\n");
-                    } else if (strcmp(rx_line, "CMD:STATUS") == 0) {
-                        snprintf(uart_msg, sizeof(uart_msg),
-                                 "STATUS|M_GAS=%d|M_PWR=%d\n",
-                                 manual_gas_cut ? 1 : 0, manual_power_cut ? 1 : 0);
-                        uart_puts(UART_ESP, uart_msg);
-                    } else {
-                        printf("[UART RX] Unknown cmd: %s\n", rx_line);
                     }
                     rx_len = 0;
                 }
@@ -265,31 +265,52 @@ int main() {
             }
         }
 
-        // Heartbeat out, and link check (3 s without a heartbeat = link lost)
-        uart_puts(UART_ESP, "$0,HB,*12\n");
-        bool link_ok = (to_ms_since_boot(get_absolute_time()) - last_hb_ms) < 3000;
-        if (link_ok != link_was_ok) {
-            printf(link_ok ? "[LINK] OK\n" : "[LINK] LOST\n");
-            link_was_ok = link_ok;
+        // 2. Once per second (every 10 ticks): read DHT22 & send Heartbeat
+        if (tick_10hz == 0) {
+            last_dht = read_dht22(PIN_DHT22);
+
+            uart_puts(UART_ESP, "$0,HB,*12\n");
+            bool link_ok = (to_ms_since_boot(get_absolute_time()) - last_hb_ms) < 3000;
+            if (link_ok != link_was_ok) {
+                printf(link_ok ? "[LINK] OK\n" : "[LINK] LOST\n");
+                link_was_ok = link_ok;
+            }
         }
 
-        uint16_t gas_raw = adc_read();
-        bool gas_dout_low = (gpio_get(PIN_MQ9_DOUT) == 0);
-        bool gas_hazard = gas_dout_low || (gas_raw >= GAS_ADC_THRESHOLD);
+        // 3. 10 Hz MQ-9 sampling & 1.0 s moving average
+        uint16_t raw_sample = adc_read();
+        gas_sum -= gas_buf[gas_idx];
+        gas_buf[gas_idx] = raw_sample;
+        gas_sum += raw_sample;
+        gas_idx = (gas_idx + 1) % MA_WINDOW;
+        uint16_t gas_avg = static_cast<uint16_t>(gas_sum / MA_WINDOW);
 
-        DhtReading dht = read_dht22(PIN_DHT22);
-        bool temp_hazard = dht.valid && (dht.temperature_c >= TEMP_HIGH_THRESHOLD);
-        bool any_hazard = gas_hazard || temp_hazard;
-        bool raw_hazard = any_hazard;
-        if (raw_hazard) hazard_latched = true;
-        if (hazard_latched && !raw_hazard && gpio_get(PIN_RESET) == 0) hazard_latched = false;
-        any_hazard = hazard_latched;
+        bool gas_dout_low = (gpio_get(PIN_MQ9_DOUT) == 0);
+        bool gas_raw_hazard  = gas_dout_low || (gas_avg >= GAS_ADC_THRESHOLD);
+        bool temp_raw_hazard = last_dht.valid && (last_dht.temperature_c >= TEMP_HIGH_THRESHOLD);
+        bool raw_hazard      = gas_raw_hazard || temp_raw_hazard;
+
+        // 4. 1.0 s confirmation window (10 consecutive 100ms ticks) & Latch
+        if (raw_hazard) {
+            if (confirm_ticks < CONFIRM_TICKS_REQ) confirm_ticks++;
+        } else {
+            confirm_ticks = 0;
+        }
+
+        bool confirmed_hazard = (confirm_ticks >= CONFIRM_TICKS_REQ);
+        if (confirmed_hazard) {
+            hazard_latched = true;
+        }
+        if (hazard_latched && !raw_hazard && gpio_get(PIN_RESET) == 0) {
+            hazard_latched = false;
+        }
+
+        bool any_hazard = hazard_latched;
         last_any_hazard = any_hazard;
 
-        // Relays: safety hazard overrides restore; manual command can also cut
-        bool gas_relay_on   = (!gas_hazard) && (!manual_gas_cut);
+        // 5. Drive relays & indicators immediately (100ms responsiveness)
+        bool gas_relay_on   = (!confirmed_hazard) && (!manual_gas_cut) && (!hazard_latched);
         bool power_relay_on = (!any_hazard) && (!manual_power_cut);
-        gas_relay_on = gas_relay_on && !hazard_latched;
 
         gpio_put(PIN_RELAY_GAS, gas_relay_on ? 1 : 0);
         gpio_put(PIN_RELAY_POWER, power_relay_on ? 1 : 0);
@@ -298,46 +319,49 @@ int main() {
             gpio_put(PIN_LED_SAFE, 0);
             gpio_put(PIN_LED_ALARM, 1);
             gpio_put(PIN_BUZZER, 1);
-
-            const char* reason = (gas_hazard && temp_hazard) ? "GAS+TEMP"
-                               : (gas_hazard ? "GAS" : "TEMP");
-
-            snprintf(uart_msg, sizeof(uart_msg),
-                     "ALERT:%s|ADC=%u|T=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
-                     reason, gas_raw,
-                     dht.valid ? dht.temperature_c : -1.0f,
-                     dht.valid ? dht.humidity_rh : -1.0f,
-                     gas_relay_on ? 1 : 0, power_relay_on ? 1 : 0);
-            uart_puts(UART_ESP, uart_msg);
-
-            printf("[ALARM:%s] GasRly=%s PwrRly=%s | ADC=%u | Temp=%.1fC Hum=%.1f%%\n",
-                   reason,
-                   gas_relay_on ? "ON" : "CUT",
-                   power_relay_on ? "ON" : "CUT",
-                   gas_raw,
-                   dht.valid ? dht.temperature_c : -1.0f,
-                   dht.valid ? dht.humidity_rh : -1.0f);
         } else {
             gpio_put(PIN_LED_SAFE, 1);
             gpio_put(PIN_LED_ALARM, 0);
             gpio_put(PIN_BUZZER, 0);
-
-            snprintf(uart_msg, sizeof(uart_msg),
-                     "SAFE|ADC=%u|T=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
-                     gas_raw,
-                     dht.valid ? dht.temperature_c : -1.0f,
-                     dht.valid ? dht.humidity_rh : -1.0f,
-                     gas_relay_on ? 1 : 0, power_relay_on ? 1 : 0);
-            uart_puts(UART_ESP, uart_msg);
-
-            printf("[SAFE] GasRly=%s PwrRly=%s | ADC=%u | Temp=%.1fC Hum=%.1f%%\n",
-                   gas_relay_on ? "ON" : "CUT",
-                   power_relay_on ? "ON" : "CUT",
-                   gas_raw,
-                   dht.valid ? dht.temperature_c : -1.0f,
-                   dht.valid ? dht.humidity_rh : -1.0f);
         }
 
-        sleep_ms(1000);
+        // 6. Once per second (every 10 ticks): transmit telemetry & log status
+        if (tick_10hz == 0) {
+            if (any_hazard) {
+                const char* reason = (gas_raw_hazard && temp_raw_hazard) ? "GAS+TEMP"
+                                   : (gas_raw_hazard ? "GAS" : "TEMP");
+                snprintf(uart_msg, sizeof(uart_msg),
+                         "ALERT:%s|ADC_AVG=%u|T=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
+                         reason, gas_avg,
+                         last_dht.valid ? last_dht.temperature_c : -1.0f,
+                         last_dht.valid ? last_dht.humidity_rh : -1.0f,
+                         gas_relay_on ? 1 : 0, power_relay_on ? 1 : 0);
+                uart_puts(UART_ESP, uart_msg);
+                printf("[ALARM:%s] GasRly=%s PwrRly=%s | AvgADC=%u | Temp=%.1fC Hum=%.1f%%\n",
+                       reason,
+                       gas_relay_on ? "ON" : "CUT",
+                       power_relay_on ? "ON" : "CUT",
+                       gas_avg,
+                       last_dht.valid ? last_dht.temperature_c : -1.0f,
+                       last_dht.valid ? last_dht.humidity_rh : -1.0f);
+            } else {
+                snprintf(uart_msg, sizeof(uart_msg),
+                         "SAFE|ADC_AVG=%u|T=%.1f|H=%.1f|GAS_RLY=%d|PWR_RLY=%d\n",
+                         gas_avg,
+                         last_dht.valid ? last_dht.temperature_c : -1.0f,
+                         last_dht.valid ? last_dht.humidity_rh : -1.0f,
+                         gas_relay_on ? 1 : 0, power_relay_on ? 1 : 0);
+                uart_puts(UART_ESP, uart_msg);
+                printf("[SAFE] GasRly=%s PwrRly=%s | AvgADC=%u | Temp=%.1fC Hum=%.1f%%\n",
+                       gas_relay_on ? "ON" : "CUT",
+                       power_relay_on ? "ON" : "CUT",
+                       gas_avg,
+                       last_dht.valid ? last_dht.temperature_c : -1.0f,
+                       last_dht.valid ? last_dht.humidity_rh : -1.0f);
+            }
+        }
+
+        tick_10hz = (tick_10hz + 1) % 10;
+        sleep_ms(100);
     }
 }

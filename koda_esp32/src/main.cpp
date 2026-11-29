@@ -14,7 +14,7 @@ uint8_t pendingSeq = 0;
 char pendingFrame[64];
 uint8_t attempts = 0;
 unsigned long lastTry = 0;
-const unsigned long RETRY_MS = 1500;
+const unsigned long RETRY_MS = 200;
 const uint8_t MAX_ATTEMPTS = 3;
 const unsigned long HB_TIMEOUT_MS = 3000;
 
